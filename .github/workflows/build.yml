@@ -1,0 +1,79 @@
+name: Build APK and EXE
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      # Android SDK уже установлен на раннере. Достаточно принять лицензии,
+      # остальное (platform, build-tools) Gradle докачает сам.
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VirtualMonitor-Android-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install pyinstaller -r pc/requirements.txt
+
+      - name: Build exe
+        run: pyinstaller --noconsole --onefile --name VirtualMonitor pc/virtual_monitor_pc.py
+
+      # Попытка положить установщик драйвера виртуального дисплея рядом с exe.
+      # Если не получится, программа сама откроет страницу загрузки драйвера.
+      - name: Fetch virtual display driver (best effort)
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/driver | Out-Null
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; "User-Agent" = "virtual-monitor-ci" }
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/VirtualDrivers/Virtual-Display-Driver/releases/latest" -Headers $headers
+          $asset = $rel.assets | Where-Object { $_.name -match '\.(exe|msi)$' -and $_.name -match 'x64|setup|install' } | Select-Object -First 1
+          if ($asset) {
+            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile ("dist/driver/" + $asset.name)
+            Write-Host "Downloaded $($asset.name)"
+          } else {
+            Write-Host "No installer asset found. Assets were:"
+            $rel.assets | ForEach-Object { Write-Host $_.name }
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VirtualMonitor-Windows
+          path: |
+            dist/VirtualMonitor.exe
+            dist/driver
+          if-no-files-found: error
