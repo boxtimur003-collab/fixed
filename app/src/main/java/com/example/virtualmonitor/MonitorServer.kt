@@ -1,5 +1,6 @@
 package com.example.virtualmonitor
 
+import android.content.Context
 import android.graphics.BitmapFactory
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -32,6 +33,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 data class PendingRequest(val pcName: String, val ip: String)
 
@@ -53,9 +55,10 @@ data class ServerState(
  *   {"app":"pm","v":2,"name":"<имя телефона>","port":5555}
  *
  * Подключение (TCP, порт 5555):
- *   ПК  -> телефон: "PM2 <имя ПК>\n"
- *   телефон показывает запрос; если разрешили:
- *   телефон -> ПК:  {"width":..,"height":..,"fps":..,"quality":..}\n   (иначе "DENIED\n")
+ *   источник -> монитор: "PM2 <имя>\t<id источника>\t<токен>\n"  (id и токен необязательны)
+ *   монитор проверяет токен сопряжения; если его нет или он неверный, показывает запрос.
+ *   монитор -> источник:  {"width":..,"height":..,"fps":..,"quality":..,"id":..,"name":..,"type":..,"token":..}\n
+ *                        (token приходит только при «Запомнить», иначе "DENIED\n")
  *   ПК  -> телефон: кадры: 4 байта длины (big-endian) + JPEG; длина 0 = keep-alive
  *   телефон -> ПК:  события строками JSON:
  *       {"t":"click","x":0..1,"y":0..1,"b":"left|right"}
@@ -76,14 +79,17 @@ object MonitorServer {
     @Volatile private var currentClient: Socket? = null
     @Volatile private var outbox: Channel<String>? = null
     private val decisions = LinkedBlockingQueue<Int>()
+    @Volatile private var myName: String = "Телефон"
 
-    fun start(deviceName: String, settings: () -> SettingsState, onTrust: (String) -> Unit) {
+    fun start(context: Context, deviceName: String, store: SettingsStore) {
         if (_state.value.running) return
+        val app = context.applicationContext
         val s = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         serverScope = s
+        myName = deviceName
         _state.value = ServerState(running = true)
-        s.launch { announceLoop(s, deviceName) }
-        s.launch { acceptLoop(s, settings, onTrust) }
+        s.launch { announceLoop(s, deviceName, store.deviceId) }
+        s.launch { acceptLoop(s, app, store) }
     }
 
     fun stop() {
@@ -114,12 +120,12 @@ object MonitorServer {
 
     // ───────────── Обнаружение: телефон объявляет себя в сети ─────────────
 
-    private suspend fun announceLoop(scope: CoroutineScope, deviceName: String) {
+    private suspend fun announceLoop(scope: CoroutineScope, deviceName: String, deviceId: String) {
         try {
             DatagramSocket().use { sock ->
                 sock.broadcast = true
                 val safe = deviceName.replace("\\", "\\\\").replace("\"", "\\\"")
-                val payload = "{\"app\":\"pm\",\"v\":2,\"name\":\"$safe\",\"port\":$PORT,\"type\":\"phone\"}".toByteArray()
+                val payload = "{\"app\":\"pm\",\"v\":3,\"id\":\"$deviceId\",\"name\":\"$safe\",\"port\":$PORT,\"type\":\"phone\"}".toByteArray()
                 while (scope.isActive) {
                     for (addr in broadcastAddresses()) {
                         try {
@@ -138,7 +144,7 @@ object MonitorServer {
 
     // ───────────── Подключение ПК ─────────────
 
-    private fun acceptLoop(scope: CoroutineScope, settings: () -> SettingsState, onTrust: (String) -> Unit) {
+    private fun acceptLoop(scope: CoroutineScope, app: Context, store: SettingsStore) {
         try {
             val ss = ServerSocket()
             ss.reuseAddress = true
@@ -147,7 +153,7 @@ object MonitorServer {
             while (scope.isActive) {
                 val client = ss.accept()
                 currentClient = client
-                handleClient(scope, client, settings, onTrust)
+                handleClient(scope, client, app, store)
             }
         } catch (e: Exception) {
             if (_state.value.running) {
@@ -159,8 +165,8 @@ object MonitorServer {
     private fun handleClient(
         scope: CoroutineScope,
         client: Socket,
-        settings: () -> SettingsState,
-        onTrust: (String) -> Unit,
+        app: Context,
+        store: SettingsStore,
     ) {
         val frames = Channel<ByteArray>(1, BufferOverflow.DROP_OLDEST)
         val box = Channel<String>(Channel.UNLIMITED)
@@ -178,17 +184,28 @@ object MonitorServer {
                 output.flush()
                 return
             }
-            val pcName = hello.substring(4).trim().take(64).ifBlank { "ПК" }
+            val parts = hello.substring(4).split("\t")
+            val pcName = parts[0].trim().take(64).ifBlank { "ПК" }
+            val srcId = parts.getOrElse(1) { "" }.trim().take(64)
+            val srcToken = parts.getOrElse(2) { "" }.trim().take(128)
             val ip = client.inetAddress?.hostAddress ?: ""
 
-            var allowed = settings().trusted.contains(pcName)
+            // Сопряжённое устройство (верный id + токен) подключается без запроса
+            var allowed = store.isTrusted(srcId, srcToken)
+            var newToken: String? = null
             if (!allowed) {
                 decisions.clear()
                 _state.update { it.copy(pending = PendingRequest(pcName, ip)) }
+                Waker.wake(app, "Запрос на подключение", "«$pcName» хочет показать свой экран на этом устройстве")
                 val d = decisions.poll(30, TimeUnit.SECONDS) ?: 0
                 _state.update { it.copy(pending = null) }
-                if (d == 2) onTrust(pcName)
+                if (d == 2 && srcId.isNotEmpty()) {
+                    newToken = randomToken()
+                    store.addTrusted(srcId, pcName, newToken)
+                }
                 allowed = d >= 1
+            } else {
+                Waker.wake(app, "Монитор подключён", "«$pcName» показывает экран на этом устройстве")
             }
             if (!allowed) {
                 output.write("DENIED\n".toByteArray())
@@ -196,10 +213,14 @@ object MonitorServer {
                 return
             }
 
-            val cfg = settings()
+            val cfg = store.state.value
             val (w, h) = Options.resolutions[cfg.resIndex]
             val quality = Options.qualityValues[cfg.qualityIndex]
-            output.write("{\"width\":$w,\"height\":$h,\"fps\":${cfg.fps},\"quality\":$quality}\n".toByteArray())
+            val reply = JSONObject()
+                .put("width", w).put("height", h).put("fps", cfg.fps).put("quality", quality)
+                .put("id", store.deviceId).put("name", myName).put("type", "phone")
+            if (newToken != null) reply.put("token", newToken)
+            output.write((reply.toString() + "\n").toByteArray())
             output.flush()
 
             outbox = box
@@ -259,7 +280,7 @@ object MonitorServer {
 
     private fun readLine(input: InputStream): String {
         val bos = ByteArrayOutputStream()
-        while (bos.size() < 256) {
+        while (bos.size() < 1024) {
             val b = input.read()
             if (b < 0) throw EOFException()
             if (b == '\n'.code) return bos.toString("UTF-8").trim()
@@ -294,7 +315,8 @@ fun localAddresses(): List<String> = try {
     NetworkInterface.getNetworkInterfaces().toList()
         .filter { it.isUp && !it.isLoopback }
         .flatMap { it.inetAddresses.toList() }
-        .filter { it is Inet4Address && it.isSiteLocalAddress }
+        .filter { it is Inet4Address && !it.isLoopbackAddress && !it.isLinkLocalAddress }
+        .sortedBy { if (it.isSiteLocalAddress) 0 else 1 }
         .mapNotNull { it.hostAddress }
 } catch (e: Exception) {
     emptyList()

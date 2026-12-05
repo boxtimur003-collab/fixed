@@ -64,14 +64,28 @@ object SourceState {
     }
 }
 
-fun startCapture(context: Context, code: Int, data: Intent, host: String, port: Int, name: String) {
-    SourceState.set(SourcePhase.CONNECTING, "$host:$port")
+/**
+ * @param targets адреса «хост:порт» по порядку: пробуем каждый, пока один не ответит
+ * @param monitorId id сопряжённого монитора (пусто, если подключаемся впервые)
+ * @param token токен сопряжения (пусто, если подключаемся впервые)
+ */
+fun startCapture(
+    context: Context,
+    code: Int,
+    data: Intent,
+    targets: List<String>,
+    monitorId: String,
+    token: String,
+    name: String,
+) {
+    SourceState.set(SourcePhase.CONNECTING, targets.firstOrNull() ?: "")
     val i = Intent(context, CaptureService::class.java)
         .setAction(CaptureService.ACTION_START)
         .putExtra("code", code)
         .putExtra("data", data)
-        .putExtra("host", host)
-        .putExtra("port", port)
+        .putStringArrayListExtra("targets", ArrayList(targets))
+        .putExtra("monitorId", monitorId)
+        .putExtra("token", token)
         .putExtra("name", name)
     ContextCompat.startForegroundService(context, i)
 }
@@ -83,7 +97,7 @@ fun stopCapture(context: Context) {
 
 fun readProtoLine(input: InputStream): String {
     val bos = ByteArrayOutputStream()
-    while (bos.size() < 256) {
+    while (bos.size() < 1024) {
         val b = input.read()
         if (b < 0) throw EOFException()
         if (b == '\n'.code) return bos.toString("UTF-8").trim()
@@ -123,10 +137,11 @@ class CaptureService : Service() {
         val code = intent.getIntExtra("code", 0)
         @Suppress("DEPRECATION")
         val data = intent.getParcelableExtra<Intent>("data")
-        val host = intent.getStringExtra("host") ?: ""
-        val port = intent.getIntExtra("port", MonitorServer.PORT)
+        val targets = intent.getStringArrayListExtra("targets") ?: arrayListOf()
+        val monitorId = intent.getStringExtra("monitorId") ?: ""
+        val token = intent.getStringExtra("token") ?: ""
         val name = intent.getStringExtra("name") ?: Build.MODEL
-        if (data == null || host.isEmpty()) {
+        if (data == null || targets.isEmpty()) {
             SourceState.set(SourcePhase.ERROR, "Нет разрешения на захват экрана")
             stopSelf()
             return START_NOT_STICKY
@@ -136,7 +151,7 @@ class CaptureService : Service() {
         stoppedByUser = false
         Thread {
             try {
-                stream(code, data, host, port, name)
+                stream(code, data, targets, monitorId, token, name)
                 if (!stoppedByUser && SourceState.state.value.phase == SourcePhase.STREAMING) {
                     SourceState.set(SourcePhase.ENDED, "Соединение закрыто")
                 }
@@ -171,7 +186,47 @@ class CaptureService : Service() {
         }
     }
 
-    private fun stream(code: Int, data: Intent, host: String, port: Int, name: String) {
+    private fun realMetrics(): DisplayMetrics {
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        (getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(dm)
+        return dm
+    }
+
+    /** Размер кадра с учётом текущей ориентации экрана и ограничения монитора. */
+    private fun calcSize(dm: DisplayMetrics, maxW: Int, maxH: Int): Pair<Int, Int> {
+        val longEdge = maxOf(dm.widthPixels, dm.heightPixels).toFloat()
+        val shortEdge = minOf(dm.widthPixels, dm.heightPixels).toFloat()
+        val scale = minOf(1f, maxOf(maxW, maxH) / longEdge, minOf(maxW, maxH) / shortEdge)
+        val w = ((dm.widthPixels * scale).toInt() / 2) * 2
+        val h = ((dm.heightPixels * scale).toInt() / 2) * 2
+        return Pair(maxOf(w, 2), maxOf(h, 2))
+    }
+
+    private fun connectAny(targets: List<String>): Triple<Socket, String, Int> {
+        var lastError: Exception? = null
+        for ((i, t) in targets.withIndex()) {
+            if (stoppedByUser) throw IOException("Остановлено")
+            val idx = t.lastIndexOf(':')
+            val host = if (idx > 0) t.substring(0, idx) else t
+            val port = if (idx > 0) t.substring(idx + 1).toIntOrNull() ?: MonitorServer.PORT else MonitorServer.PORT
+            SourceState.set(SourcePhase.CONNECTING, "$host:$port")
+            val s = Socket()
+            sock = s
+            try {
+                s.connect(InetSocketAddress(host, port), if (i == targets.lastIndex) 8000 else 3500)
+                return Triple(s, host, port)
+            } catch (e: Exception) {
+                runCatching { s.close() }
+                lastError = e
+            }
+        }
+        val why = lastError?.message?.let { " ($it)" } ?: ""
+        throw IOException("Не удалось подключиться. Проверьте, что на втором устройстве включён монитор.$why")
+    }
+
+    private fun stream(code: Int, data: Intent, targets: List<String>, monitorId: String, token: String, name: String) {
+        val store = SettingsStore.get(applicationContext)
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val mp = mpm.getMediaProjection(code, data) ?: throw IOException("Не удалось получить доступ к экрану")
         projection = mp
@@ -184,14 +239,12 @@ class CaptureService : Service() {
             Handler(Looper.getMainLooper()),
         )
 
-        SourceState.set(SourcePhase.CONNECTING, "$host:$port")
-        val s = Socket()
-        sock = s
-        s.connect(InetSocketAddress(host, port), 8000)
+        val (s, host, port) = connectAny(targets)
         s.tcpNoDelay = true
         val input = DataInputStream(BufferedInputStream(s.getInputStream()))
         val out = DataOutputStream(BufferedOutputStream(s.getOutputStream()))
-        out.write("PM2 $name\n".toByteArray(Charsets.UTF_8))
+        val safeName = name.replace('\t', ' ').replace('\n', ' ')
+        out.write("PM2 $safeName\t${store.deviceId}\t$token\n".toByteArray(Charsets.UTF_8))
         out.flush()
 
         SourceState.set(SourcePhase.WAITING, "Подтвердите подключение на мониторе")
@@ -205,21 +258,33 @@ class CaptureService : Service() {
         val cfg = JSONObject(reply)
         s.soTimeout = 0
 
+        // Сопряжение: монитор прислал токен («Запомнить») или мы уже были сопряжены
+        val monId = cfg.optString("id", monitorId)
+        val newToken = cfg.optString("token", "")
+        val existing = store.state.value.paired.firstOrNull { it.id == monId }
+        if (monId.isNotEmpty() && (newToken.isNotEmpty() || existing != null)) {
+            val keepIp = existing != null && existing.remote.isNotBlank() && existing.remote.startsWith(host)
+            store.upsertPaired(
+                PairedDevice(
+                    id = monId,
+                    name = cfg.optString("name", existing?.name ?: host),
+                    type = cfg.optString("type", existing?.type ?: "phone"),
+                    token = if (newToken.isNotEmpty()) newToken else existing?.token ?: "",
+                    lastIp = if (keepIp) existing!!.lastIp else host,
+                    port = if (keepIp) existing!!.port else port,
+                    remote = existing?.remote ?: "",
+                ),
+            )
+        }
+
         val fps = cfg.optInt("fps", 30).coerceIn(5, 30)
         val quality = cfg.optInt("quality", 70).coerceIn(30, 95)
         val maxW = cfg.optInt("width", 1920)
         val maxH = cfg.optInt("height", 1080)
 
-        val dm = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        (getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(dm)
-        val longEdge = maxOf(dm.widthPixels, dm.heightPixels).toFloat()
-        val shortEdge = minOf(dm.widthPixels, dm.heightPixels).toFloat()
-        val scale = minOf(1f, maxOf(maxW, maxH) / longEdge, minOf(maxW, maxH) / shortEdge)
-        val w = ((dm.widthPixels * scale).toInt() / 2) * 2
-        val h = ((dm.heightPixels * scale).toInt() / 2) * 2
-
-        val r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+        var dm = realMetrics()
+        var (w, h) = calcSize(dm, maxW, maxH)
+        var r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
         reader = r
         display = mp.createVirtualDisplay(
             "pm-capture", w, h, dm.densityDpi,
@@ -241,8 +306,28 @@ class CaptureService : Service() {
         var lastSent = SystemClock.elapsedRealtime()
         var count = 0
         var tStat = lastSent
+        var tRotate = lastSent
         while (running) {
             val t0 = SystemClock.elapsedRealtime()
+
+            // Поворот экрана источника: подстраиваем виртуальный дисплей, чтобы картинка не обрезалась
+            if (t0 - tRotate >= 500) {
+                tRotate = t0
+                val dm2 = realMetrics()
+                val (nw, nh) = calcSize(dm2, maxW, maxH)
+                if (nw != w || nh != h) {
+                    val nr = ImageReader.newInstance(nw, nh, PixelFormat.RGBA_8888, 2)
+                    display?.resize(nw, nh, dm2.densityDpi)
+                    display?.surface = nr.surface
+                    runCatching { r.close() }
+                    r = nr
+                    reader = nr
+                    w = nw
+                    h = nh
+                    dm = dm2
+                }
+            }
+
             val img = r.acquireLatestImage()
             if (img != null) {
                 val jpg = try {

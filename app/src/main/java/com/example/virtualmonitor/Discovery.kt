@@ -17,7 +17,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
-data class FoundMonitor(val ip: String, val name: String, val port: Int, val type: String)
+data class FoundMonitor(val ip: String, val name: String, val port: Int, val type: String, val id: String = "")
 
 /** Ищет в сети устройства с ролью «монитор» по их UDP-объявлениям (порт 5556). */
 object Discovery {
@@ -78,6 +78,7 @@ object Discovery {
                             name = msg.optString("name", "Устройство"),
                             port = msg.optInt("port", MonitorServer.PORT),
                             type = msg.optString("type", "phone"),
+                            id = msg.optString("id", ""),
                         )
                         seen[ip] = Pair(m, System.currentTimeMillis())
                     }

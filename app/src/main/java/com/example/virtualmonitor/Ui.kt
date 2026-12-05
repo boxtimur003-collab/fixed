@@ -47,6 +47,7 @@ import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Stop
@@ -126,42 +127,50 @@ fun App(store: SettingsStore, deviceName: String) {
         onDispose { if (listing) Discovery.stop() }
     }
 
-    var pendingTarget by remember { mutableStateOf<Pair<String, Int>?>(null) }
+    var pendingPlan by remember { mutableStateOf<ConnectPlan?>(null) }
     val captureLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
-        val t = pendingTarget
+        val t = pendingPlan
         val data = res.data
         if (t != null && res.resultCode == Activity.RESULT_OK && data != null) {
-            startCapture(context, res.resultCode, data, t.first, t.second, deviceName)
+            startCapture(context, res.resultCode, data, t.targets, t.monitorId, t.token, deviceName)
             screen = Screen.SRC_ACTIVE
         }
-        pendingTarget = null
+        pendingPlan = null
     }
-    fun pickTarget(ip: String, port: Int) {
-        pendingTarget = Pair(ip, port)
+    fun connectPlan(plan: ConnectPlan) {
+        pendingPlan = plan
         val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         captureLauncher.launch(mpm.createScreenCaptureIntent())
     }
 
     SideEffect { view.keepScreenOn = settings.keepScreenOn && server.running }
 
-    // Когда ПК подключился — сразу показываем экран на весь дисплей
+    // Когда ПК подключился — сразу показываем экран на весь дисплей (в том числе если приложение открылось само)
     LaunchedEffect(server.connected) {
-        if (server.connected && screen == Screen.ACTIVE) screen = Screen.VIDEO
-        if (!server.connected && screen == Screen.VIDEO) screen = Screen.ACTIVE
+        if (server.connected) {
+            if (screen != Screen.SRC_LIST && screen != Screen.SRC_ACTIVE) screen = Screen.VIDEO
+        } else if (screen == Screen.VIDEO) {
+            screen = Screen.ACTIVE
+        }
     }
 
-    fun startServer() = MonitorServer.start(deviceName, { store.state.value }, { store.addTrusted(it) })
-    fun stopServer() = MonitorServer.stop()
+    fun startServer() = MonitorService.start(context)
+    // Явная остановка по кнопке «Остановить»
+    fun stopServer() = MonitorService.stop(context)
+    // Выход с экрана монитора: в режиме «всегда в фоне» монитор продолжает работать
+    fun releaseServer() {
+        if (!settings.autostart) MonitorService.stop(context)
+    }
 
     BackHandler(enabled = screen != Screen.ROLE) {
         when (screen) {
             Screen.VIDEO -> screen = Screen.ACTIVE
             Screen.ACTIVE -> {
-                stopServer()
+                releaseServer()
                 screen = Screen.HOME
             }
             Screen.HOME -> {
-                stopServer()
+                releaseServer()
                 screen = Screen.ROLE
             }
             Screen.SRC_ACTIVE -> {
@@ -189,7 +198,7 @@ fun App(store: SettingsStore, deviceName: String) {
                         },
                         onSettings = { screen = Screen.SETTINGS },
                         onRole = {
-                            stopServer()
+                            releaseServer()
                             screen = Screen.ROLE
                         },
                     )
@@ -220,8 +229,11 @@ fun App(store: SettingsStore, deviceName: String) {
             )
             Screen.SRC_LIST -> SourceListScreen(
                 found = found,
+                paired = settings.paired,
                 onBack = { screen = Screen.ROLE },
-                onPick = { ip, port -> pickTarget(ip, port) },
+                onConnect = { plan -> connectPlan(plan) },
+                onForget = { id -> store.removePaired(id) },
+                onRemote = { id, addr -> store.setRemote(id, addr) },
             )
             Screen.SRC_ACTIVE -> SourceActiveScreen(
                 ui = src,
@@ -240,11 +252,14 @@ fun App(store: SettingsStore, deviceName: String) {
                 textContentColor = C.muted,
                 title = { Text("Запрос на подключение") },
                 text = {
-                    Text("Компьютер «${p.pcName}» (${p.ip}) хочет использовать этот телефон как дополнительный монитор.")
+                    Text(
+                        "Устройство «${p.pcName}» (${p.ip}) хочет показать свой экран на этом телефоне. " +
+                            "«Запомнить» — сопрячь устройства: дальше подключение без запросов.",
+                    )
                 },
                 confirmButton = {
                     Row {
-                        TextButton(onClick = { MonitorServer.answer(true, true) }) { Text("Всегда", color = C.muted) }
+                        TextButton(onClick = { MonitorServer.answer(true, true) }) { Text("Запомнить", color = C.muted) }
                         TextButton(onClick = { MonitorServer.answer(true, false) }) { Text("Разрешить", color = C.blue) }
                     }
                 },
@@ -524,6 +539,7 @@ fun ActiveScreen(settings: SettingsState, server: ServerState, onStop: () -> Uni
     val ips = remember(server.running) { localAddresses() }
     val usb = settings.mode == Mode.USB
     val ip = if (usb) "127.0.0.1" else (ips.firstOrNull() ?: "нет Wi-Fi")
+    val allIps = ips.joinToString(", ")
     val (w, h) = Options.resolutions[settings.resIndex]
     val port = MonitorServer.PORT
 
@@ -603,14 +619,22 @@ fun ActiveScreen(settings: SettingsState, server: ServerState, onStop: () -> Uni
             Text("3. Подтвердите запрос на телефоне.", color = C.muted, fontSize = 13.sp)
             Spacer(Modifier.height(8.dp))
             SelectionContainer {
-                Text("Адрес для ручного ввода: $ip:$port", fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                Text(
+                    "Адрес для ручного ввода: $ip:$port" +
+                        (if (ips.size > 1) "\nВсе адреса: $allIps" else ""),
+                    fontFamily = FontFamily.Monospace, fontSize = 12.sp,
+                )
             }
         }
         Spacer(Modifier.height(16.dp))
         OutlineButton("Остановить", Icons.Filled.Stop, onStop)
         Spacer(Modifier.height(12.dp))
         Text(
-            "Не закрывайте приложение, пока монитор нужен. Чтобы выйти, нажмите «Остановить».",
+            if (settings.autostart) {
+                "Монитор работает в фоне: приложение можно закрыть, оно откроется само при подключении."
+            } else {
+                "Не закрывайте приложение, пока монитор нужен. Чтобы выйти, нажмите «Остановить»."
+            },
             color = C.muted,
             fontSize = 12.sp,
         )
@@ -662,16 +686,29 @@ fun VideoScreen(settings: SettingsState, server: ServerState) {
     val context = LocalContext.current
     val view = LocalView.current
 
+    // Ориентация экрана следует за картинкой: книжная от телефона-источника, альбомная от ПК
+    val landscape: Boolean? = frame?.let { it.width >= it.height }
     DisposableEffect(Unit) {
         val activity = context.findActivity()
         val oldOrientation = activity?.requestedOrientation
-        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         val controller = activity?.window?.let { WindowCompat.getInsetsController(it, view) }
         controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller?.hide(WindowInsetsCompat.Type.systemBars())
         onDispose {
             controller?.show(WindowInsetsCompat.Type.systemBars())
             if (oldOrientation != null) activity?.requestedOrientation = oldOrientation
+        }
+    }
+    LaunchedEffect(landscape, settings.orientation) {
+        val activity = context.findActivity()
+        activity?.requestedOrientation = when (settings.orientation) {
+            1 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            2 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            else -> when (landscape) {
+                true -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                false -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                null -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+            }
         }
     }
 
@@ -787,6 +824,11 @@ fun SettingsScreen(s: SettingsState, store: SettingsStore) {
                 Icons.Filled.Palette, "Качество картинки",
                 Options.qualityNames, s.qualityIndex,
             ) { i -> store.update { it.copy(qualityIndex = i) } }
+            HorizontalDivider(color = C.border)
+            DropdownRow(
+                Icons.Filled.ScreenRotation, "Ориентация монитора",
+                Options.orientationNames, s.orientation,
+            ) { i -> store.update { it.copy(orientation = i) } }
         }
         Spacer(Modifier.height(8.dp))
         Text(
@@ -810,6 +852,31 @@ fun SettingsScreen(s: SettingsState, store: SettingsStore) {
             }
         }
 
+        SectionTitle("Фоновая работа")
+        val ctx = LocalContext.current
+        AppCard(padding = 0.dp) {
+            SwitchRow(Icons.Filled.PlayArrow, "Всегда ждать подключения в фоне", s.autostart) { v ->
+                store.update { it.copy(autostart = v) }
+                if (v) MonitorService.start(ctx) else MonitorService.stop(ctx)
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Монитор работает как служба: ПК или другой телефон подключатся, даже если приложение закрыто, " +
+                "а приложение откроется само. Служба стартует и после перезагрузки телефона.",
+            color = C.muted, fontSize = 12.sp,
+        )
+        Spacer(Modifier.height(10.dp))
+        OutlineButton("Разрешить открытие поверх других приложений") { openOverlaySettings(ctx) }
+        Spacer(Modifier.height(8.dp))
+        OutlineButton("Не ограничивать работу в фоне (батарея)") { openBatterySettings(ctx) }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "Без этих двух разрешений Android может не открыть приложение сам или усыпить Wi-Fi: " +
+                "тогда вместо автооткрытия придёт уведомление.",
+            color = C.muted, fontSize = 12.sp,
+        )
+
         SectionTitle("Безопасность")
         AppCard(padding = 0.dp) {
             Row(
@@ -819,9 +886,9 @@ fun SettingsScreen(s: SettingsState, store: SettingsStore) {
                 Icon(Icons.Filled.VpnKey, null, tint = C.muted)
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
-                    Text("Доверенные компьютеры")
+                    Text("Сопряжённые источники")
                     Text(
-                        if (s.trusted.isEmpty()) "Нет: каждое подключение нужно подтверждать" else s.trusted.joinToString(),
+                        if (s.trusted.isEmpty()) "Нет: каждое подключение нужно подтверждать" else s.trusted.joinToString { it.name },
                         color = C.muted,
                         fontSize = 13.sp,
                     )
@@ -844,7 +911,7 @@ fun AboutScreen() {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
         Text("О приложении", fontSize = 24.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(4.dp))
-        Text("Виртуальный монитор 2.0", color = C.muted)
+        Text("Виртуальный монитор 2.1", color = C.muted)
 
         SectionTitle("Как это работает")
         Text(
@@ -855,6 +922,12 @@ fun AboutScreen() {
         Spacer(Modifier.height(10.dp))
         Text(
             "Касание — левый клик, долгое нажатие — правый клик, движение пальцем — перетаскивание.",
+        )
+        SectionTitle("Сопряжение и удалённый доступ")
+        Text(
+            "При первом подключении выберите «Запомнить»: устройства сопрягутся, и дальше подключение " +
+                "идёт одним нажатием в разделе «Сопряжённые устройства». Для доступа не из дома задайте " +
+                "в сопряжённом устройстве удалённый адрес (VPN вроде Tailscale или проброс порта 5555).",
         )
 
         SectionTitle("Ограничения")
@@ -923,28 +996,123 @@ fun RoleScreen(onMonitor: () -> Unit, onSource: () -> Unit) {
 
 // ───────────────────────── Роль «экран»: выбор монитора ─────────────────────────
 
+/** План подключения: адреса по порядку + данные сопряжения. */
+data class ConnectPlan(val targets: List<String>, val monitorId: String, val token: String)
+
+fun openOverlaySettings(ctx: Context) {
+    try {
+        ctx.startActivity(
+            android.content.Intent(
+                android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                android.net.Uri.parse("package:" + ctx.packageName),
+            ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+    } catch (e: Exception) {
+        // экран настроек недоступен на этом устройстве
+    }
+}
+
+fun openBatterySettings(ctx: Context) {
+    try {
+        ctx.startActivity(
+            android.content.Intent(
+                android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                android.net.Uri.parse("package:" + ctx.packageName),
+            ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+    } catch (e: Exception) {
+        try {
+            ctx.startActivity(
+                android.content.Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        } catch (e2: Exception) {
+            // игнорируем
+        }
+    }
+}
+
 @Composable
-fun SourceListScreen(found: List<FoundMonitor>, onBack: () -> Unit, onPick: (String, Int) -> Unit) {
+fun SourceListScreen(
+    found: List<FoundMonitor>,
+    paired: List<PairedDevice>,
+    onBack: () -> Unit,
+    onConnect: (ConnectPlan) -> Unit,
+    onForget: (String) -> Unit,
+    onRemote: (String, String) -> Unit,
+) {
     var manual by remember { mutableStateOf("") }
+    var editRemote by remember { mutableStateOf<PairedDevice?>(null) }
+    var remoteText by remember { mutableStateOf("") }
+    val pairedIds = paired.map { it.id }.toSet()
+
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Назад") }
             Spacer(Modifier.width(8.dp))
             Text("Это экран", fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
         }
-        Spacer(Modifier.height(8.dp))
-        Text(
-            "Выберите монитор. На другом устройстве откройте приложение и выберите роль «Это монитор».",
-            color = C.muted,
-            fontSize = 13.sp,
-        )
+
+        SectionTitle("Сопряжённые устройства")
+        if (paired.isEmpty()) {
+            AppCard {
+                Text(
+                    "Пока пусто. Подключитесь к монитору ниже и в запросе на мониторе выберите «Запомнить» — " +
+                        "он появится здесь, и дальше подключение будет в одно нажатие.",
+                    color = C.muted, fontSize = 13.sp,
+                )
+            }
+        }
+        paired.forEach { p ->
+            val live = found.firstOrNull { it.id == p.id }
+            AppCard(modifier = Modifier.padding(vertical = 5.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        if (p.type == "pc") Icons.Filled.DesktopWindows else Icons.Filled.PhoneAndroid,
+                        null, tint = C.blue, modifier = Modifier.size(32.dp),
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(p.name, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            if (live != null) "В сети · ${live.ip}"
+                            else if (p.remote.isNotBlank()) "Не видно в сети · есть удалённый адрес"
+                            else "Не видно в сети · ${p.lastIp}",
+                            color = if (live != null) C.green else C.muted, fontSize = 12.sp,
+                        )
+                    }
+                    Button(
+                        onClick = { onConnect(ConnectPlan(targetsFor(p, found), p.id, p.token)) },
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = C.blue, contentColor = Color.White),
+                    ) { Text("Подключить") }
+                }
+                Row {
+                    TextButton(onClick = {
+                        remoteText = p.remote
+                        editRemote = p
+                    }) { Text("Удалённый адрес", color = C.muted, fontSize = 12.sp) }
+                    TextButton(onClick = { onForget(p.id) }) { Text("Забыть", color = C.red, fontSize = 12.sp) }
+                }
+            }
+        }
+        if (paired.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Если приложение на втором телефоне закрыто — оно откроется само (при включённой фоновой " +
+                    "работе). На ПК должна быть запущена программа в роли монитора.",
+                color = C.muted, fontSize = 12.sp,
+            )
+        }
+
         SectionTitle("Мониторы рядом")
-        if (found.isEmpty()) {
+        val nearby = found.filter { it.id.isEmpty() || it.id !in pairedIds }
+        if (nearby.isEmpty()) {
             AppCard {
                 Text("Пока никого нет. Устройства должны быть в одной Wi-Fi сети.", color = C.muted, fontSize = 13.sp)
             }
         }
-        found.forEach { m ->
+        nearby.forEach { m ->
             AppCard(modifier = Modifier.padding(vertical = 5.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
@@ -960,13 +1128,14 @@ fun SourceListScreen(found: List<FoundMonitor>, onBack: () -> Unit, onPick: (Str
                         )
                     }
                     Button(
-                        onClick = { onPick(m.ip, m.port) },
+                        onClick = { onConnect(ConnectPlan(listOf("${m.ip}:${m.port}"), m.id, "")) },
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = C.blue, contentColor = Color.White),
                     ) { Text("Дублировать") }
                 }
             }
         }
+
         SectionTitle("Подключение вручную")
         OutlinedTextField(
             value = manual,
@@ -981,7 +1150,7 @@ fun SourceListScreen(found: List<FoundMonitor>, onBack: () -> Unit, onPick: (Str
             if (text.isNotEmpty()) {
                 val host = text.substringBefore(":")
                 val port = text.substringAfter(":", "").toIntOrNull() ?: MonitorServer.PORT
-                onPick(host, port)
+                onConnect(ConnectPlan(listOf("$host:$port"), "", ""))
             }
         }
         Spacer(Modifier.height(16.dp))
@@ -990,6 +1159,41 @@ fun SourceListScreen(found: List<FoundMonitor>, onBack: () -> Unit, onPick: (Str
                 "с компьютера Windows: запустите на нём программу «Виртуальный монитор» и выберите роль «Это экран».",
             color = C.muted,
             fontSize = 12.sp,
+        )
+    }
+
+    editRemote?.let { p ->
+        AlertDialog(
+            onDismissRequest = { editRemote = null },
+            containerColor = C.surface,
+            titleContentColor = C.text,
+            textContentColor = C.muted,
+            title = { Text("Удалённый адрес: ${p.name}") },
+            text = {
+                Column {
+                    Text(
+                        "Адрес, по которому это устройство доступно не из домашней сети: IP из Tailscale/ZeroTier, " +
+                            "DDNS-имя или внешний IP с пробросом порта ${p.port}. Пример: 100.64.0.5 или home.example.com:5555",
+                        fontSize = 12.sp,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = remoteText,
+                        onValueChange = { remoteText = it },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onRemote(p.id, remoteText)
+                    editRemote = null
+                }) { Text("Сохранить", color = C.blue) }
+            },
+            dismissButton = {
+                TextButton(onClick = { editRemote = null }) { Text("Отмена", color = C.muted) }
+            },
         )
     }
 }
